@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<title>PSS Bridge</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#111;--mut:#666;--bd:#ccc;--ac:#267c54;--err:#bd3939;--box:#f7f7f7}
+@media(prefers-color-scheme:dark){:root{--bg:#161616;--fg:#ddd;--mut:#aaa;--bd:#383838;--ac:#48b989;--err:#ed8989;--box:#1d1d1d}}
+*{box-sizing:border-box}body{margin:0 auto;max-width:1040px;padding:14px;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif}
+button,input,textarea{font:inherit;color:inherit}button{padding:7px 12px;background:var(--bg);border:1px solid var(--bd);cursor:pointer;white-space:nowrap}button:hover{background:var(--box)}button:active{background:var(--ac);color:#fff}button:disabled{opacity:.5;cursor:default}
+[hidden]{display:none!important}header,.actions,.head,.history-head{display:flex;align-items:center;gap:8px}header{justify-content:space-between;margin-bottom:8px}h1{font-size:17px;margin:0}h2{font-size:13px;margin:0}.muted{color:var(--mut);font-size:12px}#status{min-height:18px;margin-bottom:10px}#status.err{color:var(--err)}
+textarea,input{width:100%;background:var(--bg);border:1px solid var(--bd);padding:9px;outline-offset:1px}textarea{resize:vertical;line-height:1.45}#raw{height:155px}#parts{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}.part{min-width:0}.head{justify-content:space-between;margin-bottom:6px}.part textarea{height:215px;background:var(--box)}.actions{justify-content:flex-end;margin-top:7px}.copy{border-color:var(--ac);font-weight:600;min-width:100px}.copy.ok{background:var(--ac);color:#fff}
+#login{max-width:290px;margin:19vh auto 0}#login h1{margin-bottom:12px}#login input{margin-bottom:8px}#login button{width:100%}#loginmsg{margin-top:8px;color:var(--err);min-height:16px}
+#history{border-top:1px solid var(--bd);margin-top:18px;padding-top:10px}.history-head{justify-content:space-between}.list{margin-top:5px}.item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid var(--bd)}.item button{padding:4px 8px}.item .name{flex:1;min-width:0;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border:0;padding:3px}.item .date{color:var(--mut);font-size:11px;white-space:nowrap}
+dialog{width:min(370px,95vw);padding:18px;background:var(--bg);color:var(--fg);border:1px solid var(--bd)}dialog::backdrop{background:#0008}dialog input{margin:8px 0}dialog .actions{margin-top:10px}
+@media(max-width:650px){#parts{grid-template-columns:1fr}#raw{height:130px}.part textarea{height:160px}body{padding:10px}.item .date{display:none}}
+</style>
+</head>
+<body>
+<section id="login">
+<h1>PSS Bridge</h1>
+<input id="password" type="password" placeholder="Password" autocomplete="off" aria-label="Password">
+<button id="unlock">Unlock</button><div id="loginmsg" role="status"></div>
+</section>
+<main id="app" hidden>
+<header><h1>PSS Bridge <span class="muted">/ Template + Memo</span></h1><div><button id="refresh" title="Fetch latest replies">Refresh</button> <button id="token" title="GitHub token">Token</button></div></header>
+<div id="status" class="muted" role="status"></div>
+<label for="raw"><strong>Paste the full ChatGPT reply</strong> <span class="muted">(the line --- separates Template and Memo)</span></label>
+<textarea id="raw" spellcheck="false" placeholder="Hello, Daeva!&#10;&#10;Your reply...&#10;&#10;---&#10;&#10;Issue: ...&#10;Resolution: ..."></textarea>
+<div class="actions"><button id="clear">Clear</button><button id="save">Save now</button></div>
+<div id="parts">
+<section class="part"><div class="head"><h2>Template</h2><button class="copy" id="copyTemplate">Copy Template</button></div><textarea id="template" readonly spellcheck="false" aria-label="Template preview"></textarea></section>
+<section class="part"><div class="head"><h2>Memo</h2><button class="copy" id="copyMemo">Copy Memo</button></div><textarea id="memo" readonly spellcheck="false" aria-label="Memo preview"></textarea></section>
+</div>
+<section id="history"><div class="history-head"><h2>Recent replies</h2><span class="muted" id="count"></span></div><div id="list" class="list"></div></section>
+</main>
+<dialog id="tokenDialog"><strong>GitHub token</strong><p class="muted">Required only to save. Reading works without a token when the repository is public.</p><input id="tokenValue" type="password" autocomplete="off" placeholder="GitHub token"><div class="actions"><button id="tokenCancel">Cancel</button><button id="tokenRemove">Remove</button><button id="tokenSave">Save token</button></div></dialog>
+<script>
+'use strict';
+// Same password hash and GitHub repository as the existing PSS page.
+const OWNER='phillipeque', REPO='portfolio', PATH='pss/bridge.json';
+const HASH='3b47492744946d5a188be73c702fb2e3cd1b635433f841381ae8d2e0ed67b45f';
+const API='https://api.github.com/repos/'+OWNER+'/'+REPO+'/contents/'+PATH;
+const $=id=>document.getElementById(id);
+let key=null,token=localStorage.getItem('pss_tk')||'',sha=null,entries=[],activeId=null,working=false,lastLoad=0,editEpoch=0,autoTimer=0;
+const bytes=s=>new TextEncoder().encode(s),string=b=>new TextDecoder().decode(b);
+function b64(b){let s='';for(let i=0;i<b.length;i+=8192)s+=String.fromCharCode(...b.subarray(i,i+8192));return btoa(s)}
+function unb64(s){const a=atob(s.replace(/\s/g,'')),b=new Uint8Array(a.length);for(let i=0;i<a.length;i++)b[i]=a.charCodeAt(i);return b}
+async function digest(s){return [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes(s)))].map(x=>x.toString(16).padStart(2,'0')).join('')}
+async function derive(password){const material=await crypto.subtle.importKey('raw',bytes(password),'PBKDF2',false,['deriveKey']);return crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt:bytes('pss-bridge-v1|phillipeque|portfolio'),iterations:120000},material,{name:'AES-GCM',length:256},false,['encrypt','decrypt'])}
+async function seal(data){const iv=crypto.getRandomValues(new Uint8Array(12));const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,bytes(JSON.stringify(data)));return JSON.stringify({v:1,iv:b64(iv),ct:b64(new Uint8Array(ct))})}
+async function unseal(text){const j=JSON.parse(text);if(j.v!==1||typeof j.iv!=='string'||typeof j.ct!=='string')throw Error('Unexpected data format');const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(j.iv)},key,unb64(j.ct));const obj=JSON.parse(string(plain));if(!Array.isArray(obj))throw Error('Invalid history');return obj}
+function status(s,error=false){$('status').textContent=s;$('status').classList.toggle('err',error)}
+function headers(){const h={Accept:'application/vnd.github+json'};if(token)h.Authorization='Bearer '+token;return h}
+function split(text){
+  const input=text.replace(/\r\n?/g,'\n').trim();const re=/^\s*---+\s*$/gm;let m,candidates=[];
+  while((m=re.exec(input))!==null)candidates.push({at:m.index,end:re.lastIndex});
+  if(!candidates.length)return {c:input,m:'',found:false};
+  const suitable=candidates.filter(x=>/^\s*(?:Issue|Follow\s*up|Investigation|Resolution)\s*:/i.test(input.slice(x.end)));
+  const hit=(suitable.length?suitable:candidates).at(-1);
+  return {c:input.slice(0,hit.at).trim(),m:input.slice(hit.end).trim(),found:true};
+}
+function showParts(){const p=split($('raw').value);$('template').value=p.c;$('memo').value=p.m;return p}
+function view(entry){activeId=entry.id;$('raw').value=entry.c+(entry.m?'\n\n---\n\n'+entry.m:'');showParts()}
+function history(){const root=$('list');root.textContent='';$('count').textContent=entries.length?entries.length+' saved':'';
+  for(const item of entries){const d=document.createElement('div');d.className='item';const name=document.createElement('button');name.className='name';name.textContent=(item.c||item.m).split('\n').find(x=>x.trim())?.slice(0,95)||'Untitled';name.title='Open this reply';name.onclick=()=>view(item);
+    const date=document.createElement('span');date.className='date';date.textContent=new Date(item.time).toLocaleString();
+    const c=document.createElement('button');c.textContent='Template';c.onclick=()=>copy(item.c,c);const m=document.createElement('button');m.textContent='Memo';m.disabled=!item.m;m.onclick=()=>copy(item.m,m);
+    d.append(name,date,c,m);root.append(d)
+  }
+}
+async function copy(s,button){if(!s){status('Nothing to copy.',true);return}try{if(navigator.clipboard&&isSecureContext)await navigator.clipboard.writeText(s);else throw Error('fallback')}catch(e){const t=document.createElement('textarea');t.value=s;t.style.cssText='position:fixed;opacity:0;left:-9999px';document.body.append(t);t.focus();t.select();const ok=document.execCommand('copy');t.remove();if(!ok){status('Copy blocked by browser; select the text manually.',true);return}}
+  button.classList.add('ok');const original=button.textContent;button.textContent='Copied!';setTimeout(()=>{button.classList.remove('ok');button.textContent=original},850)
+}
+async function load({takeLatest=true}={}){if(working)return;lastLoad=Date.now();const epoch=editEpoch;status('Syncing...');try{
+  const response=await fetch(API+'?t='+Date.now(),{headers:headers(),cache:'no-store'});
+  if(response.status===404){sha=null;entries=[];history();status('No saved replies yet. Paste one on your PC to start.');return}
+  if(!response.ok)throw Error('GitHub '+response.status);
+  const body=await response.json();const decoded=string(unb64(body.content));const fresh=await unseal(decoded);
+  sha=body.sha;entries=fresh;history();if(takeLatest&&fresh.length&&epoch===editEpoch)view(fresh[0]);status('Synced: '+fresh.length+' replies.');
+}catch(e){status('Sync failed: '+(e.name==='OperationError'?'Cannot decrypt. Check the password or encrypted file.':e.message),true)}}
+async function save(){if(working)return;if(!token){status('Set your GitHub token on this device to save (Token button).',true);return}
+  const p=showParts();if(!p.c&&!p.m){status('Paste a reply first.',true);return}if(!p.found){status('Missing separator: add a line with --- before the memo.',true);return}
+  const textSnapshot=$('raw').value,oldId=activeId,oldEntries=entries,oldSha=sha;
+  const id=oldId||('r'+Date.now().toString(36)+Math.random().toString(36).slice(2,7));
+  const next=[{id,c:p.c,m:p.m,time:Date.now()},...oldEntries.filter(x=>x.id!==id)].slice(0,12);
+  working=true;$('save').disabled=true;status('Saving encrypted reply...');
+  try{const encrypted=await seal(next);const body={message:'Update PSS Bridge replies',content:b64(bytes(encrypted))};if(sha)body.sha=sha;
+    const r=await fetch(API,{method:'PUT',headers:{...headers(),'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(r.status===409||r.status===422)throw Error('Conflict: this file changed elsewhere. Refresh, then save again.');
+    if(!r.ok)throw Error('GitHub '+r.status);
+    const j=await r.json();sha=j.content.sha;entries=next;activeId=id;history();status('Saved and synced. Open the page in AWS to copy.');
+  }catch(e){entries=oldEntries;sha=oldSha;status('Save failed: '+e.message,true)}finally{working=false;$('save').disabled=false;if($('raw').value!==textSnapshot)schedule()}
+}
+function schedule(){clearTimeout(autoTimer);if(!token)return;const p=split($('raw').value);if(!p.found||!p.c||!p.m)return;autoTimer=setTimeout(save,850)}
+$('raw').addEventListener('paste',()=>{activeId=null});
+$('raw').addEventListener('input',()=>{editEpoch++;const p=showParts();if(!p.found){status('Add a line with --- between Template and Memo.');return}status('Template and Memo separated. Auto-save in a moment...');schedule()});
+$('clear').onclick=()=>{clearTimeout(autoTimer);activeId=null;editEpoch++;$('raw').value='';showParts();status('Cleared. History was not deleted.');$('raw').focus()};
+$('save').onclick=()=>{clearTimeout(autoTimer);save()};
+$('copyTemplate').onclick=()=>copy($('template').value,$('copyTemplate'));
+$('copyMemo').onclick=()=>copy($('memo').value,$('copyMemo'));
+$('refresh').onclick=()=>load();
+$('token').onclick=()=>{$('tokenValue').value=token;$('tokenDialog').showModal();$('tokenValue').focus()};
+$('tokenCancel').onclick=()=>$('tokenDialog').close();
+$('tokenSave').onclick=()=>{token=$('tokenValue').value.trim();if(token)localStorage.setItem('pss_tk',token);else localStorage.removeItem('pss_tk');$('tokenValue').value='';$('tokenDialog').close();status(token?'Token saved on this device.':'Token removed.');};
+$('tokenRemove').onclick=()=>{token='';localStorage.removeItem('pss_tk');$('tokenValue').value='';$('tokenDialog').close();status('Token removed from this device.')};
+$('unlock').onclick=unlock;$('password').onkeydown=e=>{if(e.key==='Enter')unlock()};
+async function unlock(){if(!crypto.subtle){$('loginmsg').textContent='HTTPS is required for password protection.';return}
+  $('unlock').disabled=true;$('loginmsg').textContent='';try{const password=$('password').value;
+    if(await digest(password)!==HASH){$('loginmsg').textContent='Wrong password.';$('password').select();return}
+    key=await derive(password);$('password').value='';$('login').hidden=true;$('app').hidden=false;await load();
+  }catch(e){$('loginmsg').textContent='Cannot unlock: '+e.message}finally{$('unlock').disabled=false}}
+function refreshIfVisible(){if(!$('app').hidden&&!document.hidden&&!working&&Date.now()-lastLoad>6000)load({takeLatest:!$('raw').matches(':focus')})}
+document.addEventListener('visibilitychange',refreshIfVisible);addEventListener('focus',refreshIfVisible);
+$('password').focus();
+</script>
+</body>
+</html>
