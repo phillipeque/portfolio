@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
-<title>PSS Bridge</title>
+<title>Bridge</title>
 <link rel="icon" href="data:,">
 <style>
 :root{color-scheme:light dark;--bg:#fff;--fg:#111;--mut:#666;--bd:#ccc;--ac:#267c54;--err:#bd3939;--box:#f7f7f7}
@@ -25,12 +25,12 @@ dialog{width:min(370px,95vw);padding:18px;background:var(--bg);color:var(--fg);b
 </head>
 <body>
 <section id="login">
-<h1>PSS Bridge</h1>
+<h1>Bridge</h1>
 <input id="password" type="password" placeholder="Password" autocomplete="off" aria-label="Password">
 <button id="unlock">Unlock</button><div id="loginmsg" role="status"></div>
 </section>
 <main id="app" hidden>
-<header><h1>PSS Bridge <span class="muted">/ Template + Memo</span></h1><div><button id="refresh" title="Fetch latest replies">Refresh</button> <button id="token" title="GitHub token">Token</button></div></header>
+<header><h1>Bridge <span class="muted">/ Template + Memo</span></h1><div><button id="refresh" title="Fetch latest replies">Refresh</button> <button id="token" title="GitHub token">Token</button></div></header>
 <div id="status" class="muted" role="status"></div>
 <label for="raw"><strong>Paste the full reply</strong> <span class="muted">(the line --- separates Template and Memo)</span></label>
 <textarea id="raw" spellcheck="false" placeholder="Hello, Daeva!&#10;&#10;Your reply...&#10;&#10;---&#10;&#10;Issue: ...&#10;Resolution: ..."></textarea>
@@ -164,14 +164,14 @@ async function persist(next,message){if(working)return false;if(!token){status('
 }
 async function togglePin(id){if(working)return;
   const next=entries.map(x=>x.id===id?{...x,fav:!x.fav}:x);
-  await persist(next,'Update PSS Bridge favorites');
+  await persist(next,'Update Bridge favorites');
 }
 async function rename(id){if(working)return;
   const item=entries.find(x=>x.id===id);if(!item)return;
   const title=prompt('Reply title:',item.t||defaultTitle(item));if(title===null)return;
   const value=title.trim().slice(0,120);if(!value){status('Title cannot be empty.',true);return}
   if(value===(item.t||defaultTitle(item)))return;
-  await persist(entries.map(x=>x.id===id?{...x,t:value}:x),'Rename PSS Bridge reply');
+  await persist(entries.map(x=>x.id===id?{...x,t:value}:x),'Rename Bridge reply');
 }
 async function save(){if(working){schedule();return}
   const p=showParts();if(!p.c&&!p.m){status('Paste a reply first.',true);return}if(!p.found){status('Missing separator: add a line with --- before the memo.',true);return}
@@ -183,7 +183,7 @@ async function save(){if(working){schedule();return}
   const all=[updated,...entries.filter(x=>x.id!==id)];
   // Keep every pinned item and up to twelve recent non-pinned items.
   let regular=0;const next=all.filter(x=>x.fav||regular++<12);
-  if(await persist(next,'Update PSS Bridge replies')&&editEpoch===epoch&&$('raw').value===textSnapshot)activeId=id;
+  if(await persist(next,'Update Bridge replies')&&editEpoch===epoch&&$('raw').value===textSnapshot)activeId=id;
   if($('raw').value!==textSnapshot)schedule();
 }
 function schedule(){clearTimeout(autoTimer);if(!token)return;const p=split($('raw').value);if(!p.found||!p.c||!p.m)return;autoTimer=setTimeout(save,850)}
