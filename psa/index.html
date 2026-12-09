@@ -34,12 +34,12 @@ dialog{width:min(370px,95vw);padding:18px;background:var(--bg);color:var(--fg);b
 <div id="status" class="muted" role="status"></div>
 <label for="raw"><strong>Paste the full reply</strong> <span class="muted">(the line --- separates Template and Memo)</span></label>
 <textarea id="raw" spellcheck="false" placeholder="Hello, Daeva!&#10;&#10;Your reply...&#10;&#10;---&#10;&#10;Issue: ...&#10;Resolution: ..."></textarea>
-<div class="actions"><button id="clear">Clear</button><button id="save">Save now</button></div>
+<div class="actions"><button id="clear">Clear</button><button id="save">☆ Save favorite</button></div>
 <div id="parts">
 <section class="part"><div class="head"><h2>Template</h2><button class="copy" id="copyTemplate">Copy Template</button></div><div id="template" class="preview" tabindex="0" role="document" aria-label="Template preview with clickable links"></div></section>
 <section class="part"><div class="head"><h2>Memo</h2><button class="copy" id="copyMemo">Copy Memo</button></div><textarea id="memo" readonly spellcheck="false" aria-label="Memo preview"></textarea></section>
 </div>
-<section id="history"><div class="history-head"><h2>Recent replies</h2><span class="muted" id="count"></span></div><div id="list" class="list"></div></section>
+<section id="history"><div class="history-head"><h2>Saved favorites</h2><span class="muted" id="count"></span></div><div id="list" class="list"></div></section>
 </main>
 <dialog id="tokenDialog"><strong>GitHub token</strong><p class="muted">Required only to save. Reading works without a token when the repository is public.</p><input id="tokenValue" type="password" autocomplete="off" placeholder="GitHub token"><div class="actions"><button id="tokenCancel">Cancel</button><button id="tokenRemove">Remove</button><button id="tokenSave">Save token</button></div></dialog>
 <script>
@@ -49,7 +49,7 @@ const OWNER='phillipeque', REPO='portfolio', PATH='pss/bridge.json';
 const HASH='3b47492744946d5a188be73c702fb2e3cd1b635433f841381ae8d2e0ed67b45f';
 const API='https://api.github.com/repos/'+OWNER+'/'+REPO+'/contents/'+PATH;
 const $=id=>document.getElementById(id);
-let key=null,token=localStorage.getItem('pss_tk')||'',sha=null,entries=[],activeId=null,working=false,lastLoad=0,editEpoch=0,autoTimer=0;
+let key=null,token=localStorage.getItem('pss_tk')||'',sha=null,entries=[],activeId=null,working=false,lastLoad=0,editEpoch=0;
 const bytes=s=>new TextEncoder().encode(s),string=b=>new TextDecoder().decode(b);
 function b64(b){let s='';for(let i=0;i<b.length;i+=8192)s+=String.fromCharCode(...b.subarray(i,i+8192));return btoa(s)}
 function unb64(s){const a=atob(s.replace(/\s/g,'')),b=new Uint8Array(a.length);for(let i=0;i<a.length;i++)b[i]=a.charCodeAt(i);return b}
@@ -95,17 +95,17 @@ function clipboardHTML(s){
   return root.innerHTML;
 }
 function plainTemplate(s){
-  // Plain-text destinations still get the full URL rather than broken Markdown.
-  return s.replace(LINK_RE,(_,label,url)=>label+' ('+url+')');
+  // Plain-text destinations get clean labels; HTML carries the actual hyperlinks.
+  return s.replace(LINK_RE,(_,label)=>label);
 }
 function showParts(){const p=split($('raw').value);renderTemplate(p.c);$('memo').value=p.m;return p}
-function view(entry){activeId=entry.id;$('raw').value=entry.c+(entry.m?'\n\n---\n\n'+entry.m:'');showParts()}
+function view(entry){editEpoch++;activeId=entry.id;$('raw').value=entry.c+(entry.m?'\n\n---\n\n'+entry.m:'');showParts();updateSaveButton()}
 function defaultTitle(item){return (item.c||item.m||'').split('\n').find(x=>x.trim())?.trim().slice(0,95)||'Untitled'}
 function history(){const root=$('list');root.textContent='';const fixed=entries.filter(x=>x.fav).length;$('count').textContent=entries.length?entries.length+' saved'+(fixed?' / '+fixed+' pinned':''):'';
-  // Stable order: pinned first, then the remaining replies, each group newest first.
-  for(const item of [...entries.filter(x=>x.fav),...entries.filter(x=>!x.fav)]){
+  // Only starred replies are kept.
+  for(const item of entries){
     const d=document.createElement('div');d.className='item';
-    const star=document.createElement('button');star.className='star'+(item.fav?' on':'');star.textContent=item.fav?'★':'☆';star.title=item.fav?'Unpin':'Pin to top';star.setAttribute('aria-label',star.title);star.onclick=()=>togglePin(item.id);
+    const star=document.createElement('button');star.className='star'+(item.fav?' on':'');star.textContent=item.fav?'★':'☆';star.title='Remove from favorites';star.setAttribute('aria-label',star.title);star.onclick=()=>togglePin(item.id);
     const name=document.createElement('button');name.className='name';name.textContent=item.t||defaultTitle(item);name.title='Open this reply';name.onclick=()=>view(item);
     const edit=document.createElement('button');edit.className='edit';edit.textContent='Edit';edit.title='Edit title';edit.onclick=()=>rename(item.id);
     const date=document.createElement('span');date.className='date';date.textContent=new Date(item.time).toLocaleString();
@@ -129,6 +129,12 @@ async function copy(s,button,rich=false){
       withFormatting=true;success=true;
     }catch(e){/* Try copying as plain text below. */}
   }
+  if(!success&&rich){
+    const handler=e=>{if(!e.clipboardData)return;e.preventDefault();e.clipboardData.setData('text/html',clipboardHTML(s));e.clipboardData.setData('text/plain',plain);withFormatting=true};
+    document.addEventListener('copy',handler);
+    try{success=document.execCommand('copy')&&withFormatting}catch{}
+    finally{document.removeEventListener('copy',handler)}
+  }
   if(!success){
     try{
       if(navigator.clipboard&&isSecureContext)await navigator.clipboard.writeText(plain);
@@ -140,63 +146,92 @@ async function copy(s,button,rich=false){
     }
   }
   if(!success){status('Copy blocked by browser; select the text manually.',true);return}
-  if(rich)status(withFormatting?'Copied with hyperlinks. They should remain clickable if the destination supports rich-text paste.':'Copied as plain text. Links include their URLs because rich copying was unavailable.');
+  if(rich)status(withFormatting?'Copied with hyperlinks. They should remain clickable if the destination supports rich-text paste.':'Copied as plain text. Hyperlinks could not be preserved; use a rich-text destination.');
   button.classList.add('ok');const original=button.textContent;button.textContent='Copied!';setTimeout(()=>{button.classList.remove('ok');button.textContent=original},850);
 }
-async function load({takeLatest=true}={}){if(working)return;lastLoad=Date.now();const epoch=editEpoch;status('Syncing...');try{
-  const response=await fetch(API+'?t='+Date.now(),{headers:headers(),cache:'no-store'});
-  if(response.status===404){sha=null;entries=[];history();status('No saved replies yet. Paste one on your PC to start.');return}
-  if(!response.ok)throw Error('GitHub '+response.status);
-  const body=await response.json();const decoded=string(unb64(body.content));const fresh=await unseal(decoded);
-  sha=body.sha;entries=fresh;history();if(takeLatest&&fresh.length&&epoch===editEpoch)view(fresh[0]);status('Synced: '+fresh.length+' replies.');
-}catch(e){status('Sync failed: '+(e.name==='OperationError'?'Cannot decrypt. Check the password or encrypted file.':e.message),true)}}
-// All changes use the same encrypted file and the same single-request save path.
-async function persist(next,message){if(working)return false;if(!token){status('Set your GitHub token on this device to save (Token button).',true);return false}
-  working=true;$('save').disabled=true;status('Saving...');
+// Synchronize history only. Never overwrite the currently open draft.
+function updateSaveButton(){const saved=entries.some(x=>x.id===activeId);$('save').textContent=saved?'★ Update favorite':'☆ Save favorite';$('save').disabled=working}
+function setBusy(value){working=value;updateSaveButton()}
+async function readRemote(){
+  const r=await fetch(API+'?t='+Date.now(),{headers:headers(),cache:'no-store'});
+  if(r.status===404)return {sha:null,items:[]};
+  if(!r.ok)throw Error('GitHub '+r.status);
+  const body=await r.json();
+  return {sha:body.sha,items:await unseal(string(unb64(body.content)))};
+}
+async function writeRemote(next,baseSha,message){
+  const body={message,content:b64(bytes(await seal(next)))};
+  if(baseSha)body.sha=baseSha;
+  const r=await fetch(API,{method:'PUT',headers:{...headers(),'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(r.status===409||r.status===422)return null;
+  if(!r.ok)throw Error('GitHub '+r.status);
+  return (await r.json()).content.sha;
+}
+function applyRemote(items,newSha){sha=newSha;entries=items.filter(x=>x.fav===true);history();updateSaveButton()}
+async function load(){
+  if(working)return;setBusy(true);lastLoad=Date.now();status('Syncing favorites...');
   try{
-    const encrypted=await seal(next),body={message,content:b64(bytes(encrypted))};if(sha)body.sha=sha;
-    const r=await fetch(API,{method:'PUT',headers:{...headers(),'Content-Type':'application/json'},body:JSON.stringify(body)});
-    if(r.status===409||r.status===422)throw Error('Conflict: history changed on another device. Refresh and retry.');
-    if(!r.ok)throw Error('GitHub '+r.status);
-    sha=(await r.json()).content.sha;entries=next;history();status('Saved and synced.');return true;
+    for(let attempt=0;attempt<3;attempt++){
+      const remote=await readRemote(),favorites=remote.items.filter(x=>x.fav===true);
+      if(token&&favorites.length!==remote.items.length){
+        const newSha=await writeRemote(favorites,remote.sha,'Remove non-favorite Bridge replies');
+        if(!newSha)continue;
+        applyRemote(favorites,newSha);
+      }else applyRemote(favorites,remote.sha);
+      status('Synced: '+entries.length+' favorites.');return;
+    }
+    throw Error('History changed on another device. Refresh to retry.');
+  }catch(e){status('Sync failed: '+(e.name==='OperationError'?'Cannot decrypt. Check the password or encrypted file.':e.message),true)}
+  finally{setBusy(false)}
+}
+// Rebase each mutation on fresh remote history; retry conflicts without overwriting other favorites.
+async function persist(change,message){
+  if(working){status('Sync in progress. Please try again in a moment.');return false}
+  if(!token){status('Set your GitHub token on this device to save (Token button).',true);return false}
+  setBusy(true);status('Saving...');
+  try{
+    for(let attempt=0;attempt<3;attempt++){
+      const remote=await readRemote();
+      const next=change(remote.items.filter(x=>x.fav===true)).filter(x=>x.fav===true);
+      const newSha=await writeRemote(next,remote.sha,message);
+      if(!newSha)continue;
+      applyRemote(next,newSha);status('Favorites saved and synced.');return true;
+    }
+    throw Error('History changed on another device. Please retry.');
   }catch(e){status('Save failed: '+e.message,true);return false}
-  finally{working=false;$('save').disabled=false}
+  finally{setBusy(false)}
 }
-async function togglePin(id){if(working)return;
-  const next=entries.map(x=>x.id===id?{...x,fav:!x.fav}:x);
-  await persist(next,'Update Bridge favorites');
+async function togglePin(id){
+  if(await persist(items=>items.filter(x=>x.id!==id),'Remove Bridge favorite')){
+    if(activeId===id){activeId=null;editEpoch++;updateSaveButton()}
+  }
 }
-async function rename(id){if(working)return;
+async function rename(id){
+  if(working)return;
   const item=entries.find(x=>x.id===id);if(!item)return;
   const title=prompt('Reply title:',item.t||defaultTitle(item));if(title===null)return;
   const value=title.trim().slice(0,120);if(!value){status('Title cannot be empty.',true);return}
-  if(value===(item.t||defaultTitle(item)))return;
-  await persist(entries.map(x=>x.id===id?{...x,t:value}:x),'Rename Bridge reply');
+  await persist(items=>items.map(x=>x.id===id?{...x,t:value}:x),'Rename Bridge favorite');
 }
-async function save(){if(working){schedule();return}
-  const p=showParts();if(!p.c&&!p.m){status('Paste a reply first.',true);return}if(!p.found){status('Missing separator: add a line with --- before the memo.',true);return}
-  const textSnapshot=$('raw').value,oldId=activeId,epoch=editEpoch;
-  const previous=entries.find(x=>x.id===oldId);
-  // Editing a saved reply keeps its custom title and pinned state.
-  const id=oldId||('r'+Date.now().toString(36)+Math.random().toString(36).slice(2,7));
-  const updated={...previous,id,c:p.c,m:p.m,time:Date.now()};
-  const all=[updated,...entries.filter(x=>x.id!==id)];
-  // Keep every pinned item and up to twelve recent non-pinned items.
-  let regular=0;const next=all.filter(x=>x.fav||regular++<12);
-  if(await persist(next,'Update Bridge replies')&&editEpoch===epoch&&$('raw').value===textSnapshot)activeId=id;
-  if($('raw').value!==textSnapshot)schedule();
+async function save(){
+  const p=showParts();if(!p.c||!p.m||!p.found){status('Paste a complete reply with --- between Template and Memo.',true);return}
+  const epoch=editEpoch,textSnapshot=$('raw').value;
+  const id=activeId||('r'+Date.now().toString(36)+Math.random().toString(36).slice(2,7));
+  const updated={id,c:p.c,m:p.m,time:Date.now(),fav:true};
+  if(await persist(items=>[{...items.find(x=>x.id===id),...updated},...items.filter(x=>x.id!==id)],'Save Bridge favorite')){
+    if(editEpoch===epoch&&$('raw').value===textSnapshot){activeId=id;updateSaveButton()}
+  }
 }
-function schedule(){clearTimeout(autoTimer);if(!token)return;const p=split($('raw').value);if(!p.found||!p.c||!p.m)return;autoTimer=setTimeout(save,850)}
-$('raw').addEventListener('paste',()=>{activeId=null});
-$('raw').addEventListener('input',()=>{editEpoch++;const p=showParts();if(!p.found){status('Add a line with --- between Template and Memo.');return}status('Template and Memo separated. Auto-save in a moment...');schedule()});
-$('clear').onclick=()=>{clearTimeout(autoTimer);activeId=null;editEpoch++;$('raw').value='';showParts();status('Cleared. History was not deleted.');$('raw').focus()};
-$('save').onclick=()=>{clearTimeout(autoTimer);save()};
+$('raw').addEventListener('paste',()=>{activeId=null;editEpoch++;updateSaveButton()});
+$('raw').addEventListener('input',()=>{editEpoch++;const p=showParts();status(p.found?'Draft ready. Only starred favorites are saved.':'Add a line with --- between Template and Memo.');});
+$('clear').onclick=()=>{activeId=null;editEpoch++;$('raw').value='';showParts();updateSaveButton();status('Cleared. Favorites were not deleted.');$('raw').focus()};
+$('save').onclick=save;
 $('copyTemplate').onclick=()=>copy(split($('raw').value).c,$('copyTemplate'),true);
 $('copyMemo').onclick=()=>copy($('memo').value,$('copyMemo'));
 $('refresh').onclick=()=>load();
 $('token').onclick=()=>{$('tokenValue').value=token;$('tokenDialog').showModal();$('tokenValue').focus()};
 $('tokenCancel').onclick=()=>$('tokenDialog').close();
-$('tokenSave').onclick=()=>{token=$('tokenValue').value.trim();if(token)localStorage.setItem('pss_tk',token);else localStorage.removeItem('pss_tk');$('tokenValue').value='';$('tokenDialog').close();status(token?'Token saved on this device.':'Token removed.');};
+$('tokenSave').onclick=()=>{token=$('tokenValue').value.trim();if(token)localStorage.setItem('pss_tk',token);else localStorage.removeItem('pss_tk');$('tokenValue').value='';$('tokenDialog').close();status(token?'Token saved on this device.':'Token removed.');if(token)load();};
 $('tokenRemove').onclick=()=>{token='';localStorage.removeItem('pss_tk');$('tokenValue').value='';$('tokenDialog').close();status('Token removed from this device.')};
 $('unlock').onclick=unlock;$('password').onkeydown=e=>{if(e.key==='Enter')unlock()};
 async function unlock(){if(!crypto.subtle){$('loginmsg').textContent='HTTPS is required for password protection.';return}
@@ -204,7 +239,7 @@ async function unlock(){if(!crypto.subtle){$('loginmsg').textContent='HTTPS is r
     if(await digest(password)!==HASH){$('loginmsg').textContent='Wrong password.';$('password').select();return}
     key=await derive(password);$('password').value='';$('login').hidden=true;$('app').hidden=false;await load();
   }catch(e){$('loginmsg').textContent='Cannot unlock: '+e.message}finally{$('unlock').disabled=false}}
-function refreshIfVisible(){if(!$('app').hidden&&!document.hidden&&!working&&Date.now()-lastLoad>6000)load({takeLatest:!$('raw').matches(':focus')})}
+function refreshIfVisible(){if(!$('app').hidden&&!document.hidden&&!working&&Date.now()-lastLoad>6000)load()}
 document.addEventListener('visibilitychange',refreshIfVisible);addEventListener('focus',refreshIfVisible);
 $('password').focus();
 </script>
