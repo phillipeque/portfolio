@@ -49,7 +49,7 @@ const OWNER='phillipeque', REPO='portfolio', PATH='pss/bridge.json';
 const HASH='3b47492744946d5a188be73c702fb2e3cd1b635433f841381ae8d2e0ed67b45f';
 const API='https://api.github.com/repos/'+OWNER+'/'+REPO+'/contents/'+PATH;
 const $=id=>document.getElementById(id);
-let key=null,token=localStorage.getItem('pss_tk')||'',sha=null,entries=[],activeId=null,working=false,lastLoad=0,editEpoch=0;
+let key=null,token=localStorage.getItem('pss_tk')||'',sha=null,entries=[],activeId=null,working=false,lastLoad=0,editEpoch=0,dirty=false,draftTimer=0,remoteDraftId=null,localEditTime=0;
 const bytes=s=>new TextEncoder().encode(s),string=b=>new TextDecoder().decode(b);
 function b64(b){let s='';for(let i=0;i<b.length;i+=8192)s+=String.fromCharCode(...b.subarray(i,i+8192));return btoa(s)}
 function unb64(s){const a=atob(s.replace(/\s/g,'')),b=new Uint8Array(a.length);for(let i=0;i<a.length;i++)b[i]=a.charCodeAt(i);return b}
@@ -99,7 +99,7 @@ function plainTemplate(s){
   return s.replace(LINK_RE,(_,label)=>label);
 }
 function showParts(){const p=split($('raw').value);renderTemplate(p.c);$('memo').value=p.m;return p}
-function view(entry){editEpoch++;activeId=entry.id;$('raw').value=entry.c+(entry.m?'\n\n---\n\n'+entry.m:'');showParts();updateSaveButton()}
+function view(entry){editEpoch++;activeId=entry.id;$('raw').value=entry.c+(entry.m?'\n\n---\n\n'+entry.m:'');showParts();updateSaveButton();markDraft()}
 function defaultTitle(item){return (item.c||item.m||'').split('\n').find(x=>x.trim())?.trim().slice(0,95)||'Untitled'}
 function history(){const root=$('list');root.textContent='';const fixed=entries.filter(x=>x.fav).length;$('count').textContent=entries.length?entries.length+' saved'+(fixed?' / '+fixed+' pinned':''):'';
   // Only starred replies are kept.
@@ -149,7 +149,45 @@ async function copy(s,button,rich=false){
   if(rich)status(withFormatting?'Copied with hyperlinks. They should remain clickable if the destination supports rich-text paste.':'Copied as plain text. Hyperlinks could not be preserved; use a rich-text destination.');
   button.classList.add('ok');const original=button.textContent;button.textContent='Copied!';setTimeout(()=>{button.classList.remove('ok');button.textContent=original},850);
 }
-// Synchronize history only. Never overwrite the currently open draft.
+// One encrypted current draft, independent from the permanent favorites.
+const DRAFT_ID='__bridge_current_draft_v2__';
+function getDraft(items){return items.find(x=>x.id===DRAFT_ID)||null}
+function favoritesOf(items){return items.filter(x=>x.fav===true&&x.id!==DRAFT_ID)}
+function normalized(items){
+  const favorites=favoritesOf(items),draft=getDraft(items);
+  // Migrate the newest legacy reply, then discard all old non-favorites.
+  const legacy=items.filter(x=>x.id!==DRAFT_ID).sort((a,b)=>(b.time||0)-(a.time||0))[0];
+  return [...favorites,...(draft?[draft]:legacy?[{id:DRAFT_ID,rev:'legacy:'+legacy.id,raw:legacy.c+(legacy.m?'\n\n---\n\n'+legacy.m:''),time:legacy.time||0}]:[])];
+}
+function markDraft(){dirty=true;localEditTime=Date.now();scheduleDraft()}
+function scheduleDraft(delay=850){clearTimeout(draftTimer);if(!token||!dirty)return;draftTimer=setTimeout(flushDraft,delay)}
+function applyDraft(items,epoch){
+  const draft=getDraft(items);
+  if(!draft||dirty||epoch!==editEpoch||draft.rev===remoteDraftId)return;
+  remoteDraftId=draft.rev;
+  activeId=null;editEpoch++;$('raw').value=draft.raw||'';showParts();updateSaveButton();
+}
+async function flushDraft(){
+  clearTimeout(draftTimer);
+  if(!dirty||!token)return;
+  if(working){scheduleDraft(500);return}
+  const epoch=editEpoch,raw=$('raw').value,time=localEditTime;
+  const draft={id:DRAFT_ID,rev:crypto.randomUUID(),raw,time};
+  let superseded=false;
+  const ok=await persist(items=>{
+    const existing=getDraft(items);
+    // Do not let a delayed write from another device roll back a newer draft.
+    superseded=!!existing&&existing.time>time;
+    if(superseded)remoteDraftId=existing.rev;
+    return superseded?items:[...favoritesOf(items),draft];
+  },'Sync Bridge current draft');
+  if(ok&&epoch===editEpoch){
+    dirty=false;
+    if(superseded){status('A newer draft exists on another device. Local text preserved; edit to sync it, or Refresh to load the newer draft.');}
+    else {remoteDraftId=draft.rev;status('Draft mirrored.');}
+  }
+  if(dirty&&epoch!==editEpoch)scheduleDraft();
+}
 function updateSaveButton(){const saved=entries.some(x=>x.id===activeId);$('save').textContent=saved?'★ Update favorite':'☆ Save favorite';$('save').disabled=working}
 function setBusy(value){working=value;updateSaveButton()}
 async function readRemote(){
@@ -167,17 +205,18 @@ async function writeRemote(next,baseSha,message){
   if(!r.ok)throw Error('GitHub '+r.status);
   return (await r.json()).content.sha;
 }
-function applyRemote(items,newSha){sha=newSha;entries=items.filter(x=>x.fav===true);history();updateSaveButton()}
+function applyRemote(items,newSha){sha=newSha;entries=favoritesOf(items);history();updateSaveButton()}
 async function load(){
-  if(working)return;setBusy(true);lastLoad=Date.now();status('Syncing favorites...');
+  if(working)return;const epoch=editEpoch;setBusy(true);lastLoad=Date.now();status('Syncing...');
   try{
     for(let attempt=0;attempt<3;attempt++){
-      const remote=await readRemote(),favorites=remote.items.filter(x=>x.fav===true);
-      if(token&&favorites.length!==remote.items.length){
-        const newSha=await writeRemote(favorites,remote.sha,'Remove non-favorite Bridge replies');
+      const remote=await readRemote(),next=normalized(remote.items);
+      if(token&&JSON.stringify(next)!==JSON.stringify(remote.items)){
+        const newSha=await writeRemote(next,remote.sha,'Migrate Bridge draft and favorites');
         if(!newSha)continue;
-        applyRemote(favorites,newSha);
-      }else applyRemote(favorites,remote.sha);
+        applyRemote(next,newSha);
+      }else applyRemote(next,remote.sha);
+      applyDraft(next,epoch);
       status('Synced: '+entries.length+' favorites.');return;
     }
     throw Error('History changed on another device. Refresh to retry.');
@@ -192,7 +231,7 @@ async function persist(change,message){
   try{
     for(let attempt=0;attempt<3;attempt++){
       const remote=await readRemote();
-      const next=change(remote.items.filter(x=>x.fav===true)).filter(x=>x.fav===true);
+      const next=normalized(change(normalized(remote.items)));
       const newSha=await writeRemote(next,remote.sha,message);
       if(!newSha)continue;
       applyRemote(next,newSha);status('Favorites saved and synced.');return true;
@@ -223,15 +262,15 @@ async function save(){
   }
 }
 $('raw').addEventListener('paste',()=>{activeId=null;editEpoch++;updateSaveButton()});
-$('raw').addEventListener('input',()=>{editEpoch++;const p=showParts();status(p.found?'Draft ready. Only starred favorites are saved.':'Add a line with --- between Template and Memo.');});
-$('clear').onclick=()=>{activeId=null;editEpoch++;$('raw').value='';showParts();updateSaveButton();status('Cleared. Favorites were not deleted.');$('raw').focus()};
+$('raw').addEventListener('input',()=>{editEpoch++;const p=showParts();status(p.found?'Draft will mirror automatically.':'Add a line with --- between Template and Memo.');markDraft();});
+$('clear').onclick=()=>{activeId=null;editEpoch++;$('raw').value='';showParts();updateSaveButton();status('Cleared. Favorites were not deleted.');markDraft();$('raw').focus()};
 $('save').onclick=save;
 $('copyTemplate').onclick=()=>copy(split($('raw').value).c,$('copyTemplate'),true);
 $('copyMemo').onclick=()=>copy($('memo').value,$('copyMemo'));
-$('refresh').onclick=()=>load();
+$('refresh').onclick=()=>{if(!dirty)remoteDraftId=null;load()};
 $('token').onclick=()=>{$('tokenValue').value=token;$('tokenDialog').showModal();$('tokenValue').focus()};
 $('tokenCancel').onclick=()=>$('tokenDialog').close();
-$('tokenSave').onclick=()=>{token=$('tokenValue').value.trim();if(token)localStorage.setItem('pss_tk',token);else localStorage.removeItem('pss_tk');$('tokenValue').value='';$('tokenDialog').close();status(token?'Token saved on this device.':'Token removed.');if(token)load();};
+$('tokenSave').onclick=()=>{token=$('tokenValue').value.trim();if(token)localStorage.setItem('pss_tk',token);else localStorage.removeItem('pss_tk');$('tokenValue').value='';$('tokenDialog').close();status(token?'Token saved on this device.':'Token removed.');if(token){load();scheduleDraft();}};
 $('tokenRemove').onclick=()=>{token='';localStorage.removeItem('pss_tk');$('tokenValue').value='';$('tokenDialog').close();status('Token removed from this device.')};
 $('unlock').onclick=unlock;$('password').onkeydown=e=>{if(e.key==='Enter')unlock()};
 async function unlock(){if(!crypto.subtle){$('loginmsg').textContent='HTTPS is required for password protection.';return}
@@ -241,6 +280,7 @@ async function unlock(){if(!crypto.subtle){$('loginmsg').textContent='HTTPS is r
   }catch(e){$('loginmsg').textContent='Cannot unlock: '+e.message}finally{$('unlock').disabled=false}}
 function refreshIfVisible(){if(!$('app').hidden&&!document.hidden&&!working&&Date.now()-lastLoad>6000)load()}
 document.addEventListener('visibilitychange',refreshIfVisible);addEventListener('focus',refreshIfVisible);
+setInterval(()=>{if(!$('app').hidden&&!document.hidden&&!working){if(dirty&&token)flushDraft();else if(Date.now()-lastLoad>(token?8000:65000))load()}},4000);
 $('password').focus();
 </script>
 </body>
