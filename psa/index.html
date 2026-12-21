@@ -49,7 +49,7 @@ const OWNER='phillipeque', REPO='portfolio', PATH='pss/bridge.json';
 const HASH='3b47492744946d5a188be73c702fb2e3cd1b635433f841381ae8d2e0ed67b45f';
 const API='https://api.github.com/repos/'+OWNER+'/'+REPO+'/contents/'+PATH;
 const $=id=>document.getElementById(id);
-let key=null,token=localStorage.getItem('pss_tk')||'',sha=null,entries=[],activeId=null,working=false,lastLoad=0,editEpoch=0,dirty=false,draftTimer=0,remoteDraftId=null,localEditTime=0;
+let key=null,token=localStorage.getItem('pss_tk')||'',sha=null,entries=[],activeId=null,working=false,lastLoad=0,editEpoch=0,dirty=false,draftTimer=0,remoteDraftId=null;
 const bytes=s=>new TextEncoder().encode(s),string=b=>new TextDecoder().decode(b);
 function b64(b){let s='';for(let i=0;i<b.length;i+=8192)s+=String.fromCharCode(...b.subarray(i,i+8192));return btoa(s)}
 function unb64(s){const a=atob(s.replace(/\s/g,'')),b=new Uint8Array(a.length);for(let i=0;i<a.length;i++)b[i]=a.charCodeAt(i);return b}
@@ -159,7 +159,7 @@ function normalized(items){
   const legacy=items.filter(x=>x.id!==DRAFT_ID).sort((a,b)=>(b.time||0)-(a.time||0))[0];
   return [...favorites,...(draft?[draft]:legacy?[{id:DRAFT_ID,rev:'legacy:'+legacy.id,raw:legacy.c+(legacy.m?'\n\n---\n\n'+legacy.m:''),time:legacy.time||0}]:[])];
 }
-function markDraft(){dirty=true;localEditTime=Date.now();scheduleDraft()}
+function markDraft(){dirty=true;if(!token){status('Local draft only. Set your GitHub token to mirror it.',true);return}scheduleDraft()}
 function scheduleDraft(delay=850){clearTimeout(draftTimer);if(!token||!dirty)return;draftTimer=setTimeout(flushDraft,delay)}
 function applyDraft(items,epoch){
   const draft=getDraft(items);
@@ -171,20 +171,21 @@ async function flushDraft(){
   clearTimeout(draftTimer);
   if(!dirty||!token)return;
   if(working){scheduleDraft(500);return}
-  const epoch=editEpoch,raw=$('raw').value,time=localEditTime;
-  const draft={id:DRAFT_ID,rev:crypto.randomUUID(),raw,time};
-  let superseded=false;
+  const epoch=editEpoch,raw=$('raw').value;
+  const draft={id:DRAFT_ID,rev:crypto.randomUUID(),raw,time:Date.now()};
+  let committedRev=draft.rev;
   const ok=await persist(items=>{
     const existing=getDraft(items);
-    // Do not let a delayed write from another device roll back a newer draft.
-    superseded=!!existing&&existing.time>time;
-    if(superseded)remoteDraftId=existing.rev;
-    return superseded?items:[...favoritesOf(items),draft];
+    // The last successful GitHub write wins. Never compare clocks across devices.
+    // Avoid creating a commit when the same draft is already on the server.
+    if(existing&&existing.raw===raw){committedRev=existing.rev;return items}
+    committedRev=draft.rev;
+    return [...favoritesOf(items),draft];
   },'Sync Bridge current draft');
   if(ok&&epoch===editEpoch){
     dirty=false;
-    if(superseded){status('A newer draft exists on another device. Local text preserved; edit to sync it, or Refresh to load the newer draft.');}
-    else {remoteDraftId=draft.rev;status('Draft mirrored.');}
+    remoteDraftId=committedRev;
+    status('Draft mirrored.');
   }
   if(dirty&&epoch!==editEpoch)scheduleDraft();
 }
@@ -217,7 +218,7 @@ async function load(){
         applyRemote(next,newSha);
       }else applyRemote(next,remote.sha);
       applyDraft(next,epoch);
-      status('Synced: '+entries.length+' favorites.');return;
+      status(dirty&&!token?'Local draft only. Set your GitHub token to mirror it.':'Synced: '+entries.length+' favorites.',dirty&&!token);return;
     }
     throw Error('History changed on another device. Refresh to retry.');
   }catch(e){status('Sync failed: '+(e.name==='OperationError'?'Cannot decrypt. Check the password or encrypted file.':e.message),true)}
@@ -232,6 +233,7 @@ async function persist(change,message){
     for(let attempt=0;attempt<3;attempt++){
       const remote=await readRemote();
       const next=normalized(change(normalized(remote.items)));
+      if(JSON.stringify(next)===JSON.stringify(remote.items)){applyRemote(next,remote.sha);return true}
       const newSha=await writeRemote(next,remote.sha,message);
       if(!newSha)continue;
       applyRemote(next,newSha);status('Favorites saved and synced.');return true;
@@ -267,7 +269,15 @@ $('clear').onclick=()=>{activeId=null;editEpoch++;$('raw').value='';showParts();
 $('save').onclick=save;
 $('copyTemplate').onclick=()=>copy(split($('raw').value).c,$('copyTemplate'),true);
 $('copyMemo').onclick=()=>copy($('memo').value,$('copyMemo'));
-$('refresh').onclick=()=>{if(!dirty)remoteDraftId=null;load()};
+$('refresh').onclick=async()=>{
+  if(working)return;
+  if(dirty&&token){await flushDraft();if(dirty)return}
+  if(dirty&&!token){
+    if(!confirm('Discard the unsynced local draft and load the remote draft?'))return;
+    dirty=false;clearTimeout(draftTimer);
+  }
+  remoteDraftId=null;await load();
+};
 $('token').onclick=()=>{$('tokenValue').value=token;$('tokenDialog').showModal();$('tokenValue').focus()};
 $('tokenCancel').onclick=()=>$('tokenDialog').close();
 $('tokenSave').onclick=()=>{token=$('tokenValue').value.trim();if(token)localStorage.setItem('pss_tk',token);else localStorage.removeItem('pss_tk');$('tokenValue').value='';$('tokenDialog').close();status(token?'Token saved on this device.':'Token removed.');if(token){load();scheduleDraft();}};
